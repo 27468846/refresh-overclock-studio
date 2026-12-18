@@ -2,6 +2,7 @@ package com.doubao.ocstudio
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.SharedPreferences
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
@@ -10,11 +11,11 @@ import android.os.Looper
 import android.text.InputType
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.content.SharedPreferences
 import java.io.File
 
 class MainActivity : Activity() {
@@ -27,6 +28,7 @@ class MainActivity : Activity() {
     private lateinit var aiModel: EditText
     private lateinit var aiKey: EditText
     private lateinit var askInput: EditText
+    private lateinit var autoAi: CheckBox
     private var analysis: Engine.Analysis? = null
     private var busy = false
     /** 给 AI 看的现场材料：分析结论 + 构建日志 + 运行时证据 */
@@ -90,14 +92,23 @@ class MainActivity : Activity() {
         col.addView(aiModel)
 
         aiKey = EditText(this)
-        aiKey.hint = "API Key（只存在本机）"
+        aiKey.hint = "API Key（已内置，可改）"
         aiKey.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        aiKey.setText(prefs.getString("key", ""))
+        val savedKey = prefs.getString("key", "") ?: ""
+        aiKey.setText(if (savedKey.isNotEmpty()) savedKey else BuildConfig.NVAPI_KEY)
         col.addView(aiKey)
 
         askInput = EditText(this)
         askInput.hint = "想问 AI 的（可留空，用默认诊断）"
         col.addView(askInput)
+
+        autoAi = CheckBox(this)
+        autoAi.text = "自动 AI 诊断（分析完 / 生成完自动跑）"
+        autoAi.isChecked = prefs.getBoolean("auto", true)
+        autoAi.setOnCheckedChangeListener { _, v ->
+            getSharedPreferences("ai", MODE_PRIVATE).edit().putBoolean("auto", v).apply()
+        }
+        col.addView(autoAi)
 
         col.addView(button("AI 诊断当前结果") { aiDiagnose() })
         col.addView(button("保存 AI 设置") {
@@ -217,6 +228,7 @@ class MainActivity : Activity() {
                 .append("，htotal=").append(p.htotal).append(" vtotal=").append(p.vtotal)
                 .append("，最高 ").append(p.maxFps).append(" Hz\n")
         }
+        autoAiIfWanted()
     }
 
     private fun showCandidates() {
@@ -248,6 +260,7 @@ class MainActivity : Activity() {
             outImg.writeBytes(r.image)
             log("已生成 ${outImg.absolutePath} (${r.image.size} 字节)")
             log("下一步点 ④ 刷入并重启")
+            autoAiIfWanted()
         }
     }
 
@@ -322,11 +335,27 @@ class MainActivity : Activity() {
 
     private fun aiCfg(): Ai.Cfg {
         val p = getSharedPreferences("ai", MODE_PRIVATE)
+        val savedKey = (p.getString("key", "") ?: "").trim()
+        val key = if (savedKey.isNotEmpty()) savedKey else BuildConfig.NVAPI_KEY
         return Ai.Cfg(
             p.getString("base", Ai.DEFAULT_BASE) ?: Ai.DEFAULT_BASE,
             p.getString("model", Ai.DEFAULT_MODEL) ?: Ai.DEFAULT_MODEL,
-            p.getString("key", "") ?: ""
+            key
         )
+    }
+
+    /** 分析/生成结束后自动问一次 AI；没 key 或关了开关就安静跳过 */
+    private fun autoAiIfWanted() {
+        if (!getSharedPreferences("ai", MODE_PRIVATE).getBoolean("auto", true)) return
+        val cfg = aiCfg()
+        if (cfg.key.isBlank()) {
+            log("")
+            log("（没配置 API Key，跳过自动诊断）")
+            return
+        }
+        log("")
+        log("—— 自动 AI 诊断 ——")
+        runAi(cfg, "")
     }
 
     /** 现场证据：显示模式、VSYNC、dmesg 里的报错，都是排查刷新率问题最直接的几条。 */
@@ -348,32 +377,37 @@ class MainActivity : Activity() {
     private fun aiDiagnose() {
         val cfg = aiCfg()
         if (cfg.key.isBlank()) {
-            toast("先在下面填 API Key 再点保存")
+            toast("Key 没配置：把 Key 填进去点保存，或让打包时注入内置 Key")
             return
         }
         saveAi(aiBase.text.toString(), aiModel.text.toString(), aiKey.text.toString())
-        val fps = fpsInput.text.toString().trim()
+        val asked = askInput.text.toString().trim()
         bg {
-            log("收集现场数据…")
-            val asked = askInput.text.toString().trim()
-            val facts = runCatching { deviceFacts() }.getOrElse { "（拿不到 root 日志：${it.message}）\n" }
-            val mat = StringBuilder()
-            mat.append("目标刷新率：").append(if (fps.isEmpty()) "未填" else "$fps Hz").append('\n')
-            mat.append(material.toString())
-            if (material.isEmpty()) mat.append("（还没做过分析，先点 ①）\n")
-            mat.append("\n运行时证据：\n").append(facts)
-            val prompt = if (asked.isEmpty()) Ai.diagnosePrompt(mat.toString())
-            else asked + "\n\n现场材料：\n" + mat.toString()
-            log("发给 ${cfg.model} 分析，边输出边看…\n")
-            var streamed = false
-            val text = runCatching {
-                Ai.chat(cfg, prompt) { piece -> streamed = true; raw(piece) }
-            }.getOrElse { e ->
-                log("流式失败（${e.message}），改非流式重试…")
-                Ai.chatOnce(cfg, prompt)
-            }
-            if (!streamed) log("\n" + text)
-            log("\n—— AI 诊断结束 ——")
+            runAi(cfg, asked)
         }
+    }
+
+    /** 必须在后台线程跑 */
+    private fun runAi(cfg: Ai.Cfg, askedIn: String) {
+        val fps = fpsInput.text.toString().trim()
+        log("收集现场数据…")
+        val facts = runCatching { deviceFacts() }.getOrElse { "（拿不到 root 日志：${it.message}）\n" }
+        val mat = StringBuilder()
+        mat.append("目标刷新率：").append(if (fps.isEmpty()) "未填" else "$fps Hz").append('\n')
+        mat.append(material.toString())
+        if (material.isEmpty()) mat.append("（还没做过分析，先点 ①）\n")
+        mat.append("\n运行时证据：\n").append(facts)
+        val prompt = if (askedIn.isEmpty()) Ai.diagnosePrompt(mat.toString())
+        else askedIn + "\n\n现场材料：\n" + mat.toString()
+        log("发给 ${cfg.model} 分析，边输出边看…\n")
+        var streamed = false
+        val text = runCatching {
+            Ai.chat(cfg, prompt) { piece -> streamed = true; raw(piece) }
+        }.getOrElse { e ->
+            log("流式失败（${e.message}），改非流式重试…")
+            Ai.chatOnce(cfg, prompt)
+        }
+        if (!streamed) log("\n" + text)
+        log("\n—— AI 诊断结束 ——")
     }
 }
