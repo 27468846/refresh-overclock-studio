@@ -8,13 +8,20 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * 走 OpenAI 兼容接口（默认 NVIDIA 的 integrate.api.nvidia.com），把设备+分析日志丢给模型诊断。
+ * 走 OpenAI 兼容接口（默认 NVIDIA integrate.api.nvidia.com），把设备+分析日志丢给模型诊断。
  * 只依赖 JDK 自带的 HttpURLConnection，不引三方库。
  */
 object Ai {
 
     const val DEFAULT_BASE = "https://integrate.api.nvidia.com/v1"
-    const val DEFAULT_MODEL = "deepseek-ai/deepseek-r1"
+    const val DEFAULT_MODEL = "nvidia/nemotron-3.5-bolt-e4b"
+
+    /** 模型降级链：第一个挂了自动换下一个；和编译台一致 */
+    val DEFAULT_CHAIN = listOf(
+        "nvidia/nemotron-3.5-bolt-e4b",
+        "nvidia/nemotron-3.5-lightning-30b-a3b"
+    )
+
     const val DEFAULT_SYSTEM =
         "你是一个安卓显示驱动调试工程师。用户在做 MTK 平台 vendor_boot 里 panel ko 的刷新率超频，" +
         "方法是在 mode_XXXhz 结构前 22 字节（clock,hdisplay,hsync_start,hsync_end,htotal,hskew," +
@@ -25,11 +32,25 @@ object Ai {
 
     class Cfg(val base: String, val model: String, val key: String, val system: String = DEFAULT_SYSTEM)
 
-    /** 流式对话，onDelta 收到增量文本；返回完整回答。失败抛异常，消息可直接给人看。 */
+    /** 流式对话，onDelta 收到增量文本；模型链里第一个挂了自动降级。失败抛异常，消息可直接给人看。 */
     fun chat(cfg: Cfg, prompt: String, onDelta: (String) -> Unit = {}): String {
         if (cfg.key.isBlank()) throw IllegalStateException("还没填 API Key")
         val base = cfg.base.trim().ifEmpty { DEFAULT_BASE }.trimEnd('/')
-        val model = cfg.model.trim().ifEmpty { DEFAULT_MODEL }
+        val models = if (cfg.model.isBlank()) DEFAULT_CHAIN else listOf(cfg.model.trim())
+        var lastErr: Throwable? = null
+        for (m in models) {
+            try {
+                return callOnce(base, m, cfg, prompt, onDelta)
+            } catch (e: Throwable) {
+                lastErr = e
+            }
+        }
+        throw lastErr ?: IllegalStateException("模型调用失败")
+    }
+
+    private fun callOnce(
+        base: String, model: String, cfg: Cfg, prompt: String, onDelta: (String) -> Unit
+    ): String {
         val url = URL("$base/chat/completions")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -43,8 +64,9 @@ object Ai {
         val body = JSONObject().apply {
             put("model", model)
             put("stream", true)
-            put("temperature", 0.3)
+            put("temperature", 0.2)
             put("max_tokens", 2048)
+            put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
             put("messages", JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", cfg.system))
                 put(JSONObject().put("role", "user").put("content", prompt))
@@ -100,7 +122,7 @@ object Ai {
         val body = JSONObject().apply {
             put("model", cfg.model.trim().ifEmpty { DEFAULT_MODEL })
             put("stream", false)
-            put("temperature", 0.3)
+            put("temperature", 0.2)
             put("max_tokens", 2048)
             put("messages", JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", cfg.system))
