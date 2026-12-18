@@ -14,6 +14,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.content.SharedPreferences
 import java.io.File
 
 class MainActivity : Activity() {
@@ -22,8 +23,15 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var infoView: TextView
     private lateinit var fpsInput: EditText
+    private lateinit var aiBase: EditText
+    private lateinit var aiModel: EditText
+    private lateinit var aiKey: EditText
+    private lateinit var askInput: EditText
     private var analysis: Engine.Analysis? = null
     private var busy = false
+    /** 给 AI 看的现场材料：分析结论 + 构建日志 + 运行时证据 */
+    private val material = StringBuilder()
+    private var lastBuildLog = ""
 
     private val stockImg: File get() = File(filesDir, "vendor_boot_stock.img")
     private val outImg: File get() = File(filesDir, "vendor_boot_oc.img")
@@ -63,6 +71,40 @@ class MainActivity : Activity() {
         col.addView(button("回滚到原厂") { rollback() })
         col.addView(button("把新档位写进档位模块") { applyFpsList() })
 
+        // ---- AI 诊断 ----
+        val prefs = getSharedPreferences("ai", MODE_PRIVATE)
+        val aiTitle = TextView(this)
+        aiTitle.text = "AI 诊断（OpenAI 兼容接口，默认英伟达）"
+        aiTitle.textSize = 14f
+        aiTitle.setPadding(0, (18 * density).toInt(), 0, 0)
+        col.addView(aiTitle)
+
+        aiBase = EditText(this)
+        aiBase.hint = "接口地址，如 https://integrate.api.nvidia.com/v1"
+        aiBase.setText(prefs.getString("base", Ai.DEFAULT_BASE))
+        col.addView(aiBase)
+
+        aiModel = EditText(this)
+        aiModel.hint = "模型名，如 deepseek-ai/deepseek-r1"
+        aiModel.setText(prefs.getString("model", Ai.DEFAULT_MODEL))
+        col.addView(aiModel)
+
+        aiKey = EditText(this)
+        aiKey.hint = "API Key（只存在本机）"
+        aiKey.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        aiKey.setText(prefs.getString("key", ""))
+        col.addView(aiKey)
+
+        askInput = EditText(this)
+        askInput.hint = "想问 AI 的（可留空，用默认诊断）"
+        col.addView(askInput)
+
+        col.addView(button("AI 诊断当前结果") { aiDiagnose() })
+        col.addView(button("保存 AI 设置") {
+            saveAi(aiBase.text.toString(), aiModel.text.toString(), aiKey.text.toString())
+            toast("已保存")
+        })
+
         logView = TextView(this)
         logView.textSize = 11f
         logView.typeface = Typeface.MONOSPACE
@@ -82,6 +124,11 @@ class MainActivity : Activity() {
 
     private fun log(s: String) {
         ui.post { logView.append(if (s.endsWith("\n")) s else "$s\n") }
+    }
+
+    /** 流式输出用：原样追加，不补换行 */
+    private fun raw(s: String) {
+        ui.post { logView.append(s) }
     }
 
     private fun toast(s: String) {
@@ -157,6 +204,19 @@ class MainActivity : Activity() {
             log("  能精确匹配的更高档 " + (if (c.isEmpty()) "（无）" else c.joinToString(" ")))
             if (c.size > 1) log("  建议 ${c[c.size - 1]}（最激进）或 ${c[c.size / 2]}（保守）")
         }
+        material.setLength(0)
+        material.append("设备：").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+            .append(" / ").append(Build.DEVICE).append('\n')
+        material.append("系统：Android ").append(Build.VERSION.RELEASE)
+            .append("，内核 ").append(System.getProperty("os.version")).append('\n')
+        material.append("镜像：page=").append(a.pageSize).append(" ramdisk=").append(a.ramdiskSize)
+            .append(" cpio=").append(a.cpioEntries).append(" ko=").append(a.koCount).append('\n')
+        for (p in a.panels) {
+            material.append("面板 ").append(p.module.substringAfterLast('/'))
+                .append("：档位 ").append(p.rates.joinToString("/"))
+                .append("，htotal=").append(p.htotal).append(" vtotal=").append(p.vtotal)
+                .append("，最高 ").append(p.maxFps).append(" Hz\n")
+        }
     }
 
     private fun showCandidates() {
@@ -179,7 +239,12 @@ class MainActivity : Activity() {
                 return@bg
             }
             val raw = stockImg.readBytes()
-            val r = Engine.build(raw, fps) { s -> log(s) }
+            val blog = StringBuilder()
+            val r = Engine.build(raw, fps) { s -> blog.append(s).append('\n'); log(s) }
+            lastBuildLog = blog.toString()
+            material.setLength(0)
+            material.append("目标刷新率：").append(fps).append(" Hz\n")
+            material.append("构建日志：\n").append(lastBuildLog.take(4000)).append('\n')
             outImg.writeBytes(r.image)
             log("已生成 ${outImg.absolutePath} (${r.image.size} 字节)")
             log("下一步点 ④ 刷入并重启")
@@ -242,6 +307,73 @@ class MainActivity : Activity() {
             script.append("ls -l /data/adb/modules/*/fpsList 2>/dev/null\n")
             log(RootShell.run(script.toString()).trim())
             log("模块文件改完要重启一次")
+        }
+    }
+
+    // ---------------- AI ----------------
+
+    private fun saveAi(base: String, model: String, key: String) {
+        getSharedPreferences("ai", MODE_PRIVATE).edit()
+            .putString("base", base.trim())
+            .putString("model", model.trim())
+            .putString("key", key.trim())
+            .apply()
+    }
+
+    private fun aiCfg(): Ai.Cfg {
+        val p = getSharedPreferences("ai", MODE_PRIVATE)
+        return Ai.Cfg(
+            p.getString("base", Ai.DEFAULT_BASE) ?: Ai.DEFAULT_BASE,
+            p.getString("model", Ai.DEFAULT_MODEL) ?: Ai.DEFAULT_MODEL,
+            p.getString("key", "") ?: ""
+        )
+    }
+
+    /** 现场证据：显示模式、VSYNC、dmesg 里的报错，都是排查刷新率问题最直接的几条。 */
+    private fun deviceFacts(): String {
+        val sb = StringBuilder()
+        val slot = RootShell.slotSuffix()
+        if (slot.isNotEmpty()) sb.append("当前槽位 ").append(slot).append('\n')
+        val dm = RootShell.run("dumpsys display | grep -m1 mActiveSfDisplayMode\n").trim()
+        if (dm.isNotEmpty()) sb.append(dm).append('\n')
+        val vs = RootShell.run("dumpsys SurfaceFlinger | grep -m1 VSYNC\n").trim()
+        if (vs.isNotEmpty()) sb.append(vs).append('\n')
+        val ds = RootShell.run("dmesg | grep -i 'not support dst mode' | tail -n 3\n").trim()
+        sb.append("not support dst mode 记录：").append(if (ds.isEmpty()) "无（白名单应是通的）" else ds).append('\n')
+        val tail = RootShell.run("dmesg | grep -iE 'disp|dsi|lcm' | tail -n 15\n").trim()
+        if (tail.isNotEmpty()) sb.append("最近显示相关内核日志：\n").append(tail).append('\n')
+        return sb.toString()
+    }
+
+    private fun aiDiagnose() {
+        val cfg = aiCfg()
+        if (cfg.key.isBlank()) {
+            toast("先在下面填 API Key 再点保存")
+            return
+        }
+        saveAi(aiBase.text.toString(), aiModel.text.toString(), aiKey.text.toString())
+        val fps = fpsInput.text.toString().trim()
+        bg {
+            log("收集现场数据…")
+            val asked = askInput.text.toString().trim()
+            val facts = runCatching { deviceFacts() }.getOrElse { "（拿不到 root 日志：${it.message}）\n" }
+            val mat = StringBuilder()
+            mat.append("目标刷新率：").append(if (fps.isEmpty()) "未填" else "$fps Hz").append('\n')
+            mat.append(material.toString())
+            if (material.isEmpty()) mat.append("（还没做过分析，先点 ①）\n")
+            mat.append("\n运行时证据：\n").append(facts)
+            val prompt = if (asked.isEmpty()) Ai.diagnosePrompt(mat.toString())
+            else asked + "\n\n现场材料：\n" + mat.toString()
+            log("发给 ${cfg.model} 分析，边输出边看…\n")
+            var streamed = false
+            val text = runCatching {
+                Ai.chat(cfg, prompt) { piece -> streamed = true; raw(piece) }
+            }.getOrElse { e ->
+                log("流式失败（${e.message}），改非流式重试…")
+                Ai.chatOnce(cfg, prompt)
+            }
+            if (!streamed) log("\n" + text)
+            log("\n—— AI 诊断结束 ——")
         }
     }
 }
