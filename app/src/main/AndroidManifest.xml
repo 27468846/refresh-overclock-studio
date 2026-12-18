@@ -6,7 +6,7 @@
     <application
         android:label="超频工作台"
         android:largeHeap="true"
-        android:theme="@android:style/Theme.Material.Dark"
+        android:theme="@android:style/Theme.Material"
         android:allowBackup="false">
 
         <activity
