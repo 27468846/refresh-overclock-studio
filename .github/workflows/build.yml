@@ -20,7 +20,7 @@ jobs:
         with:
           gradle-version: '8.2'
 
-      - name: 单元测试（LZ4 / 白名单指令 / cpio）
+      - name: 单元测试（LZ4 / 白名单指令分析 / cpio）
         run: gradle test --no-daemon --stacktrace
 
       - name: 打包 APK
@@ -30,3 +30,17 @@ jobs:
         with:
           name: RefreshOverclockStudio-debug
           path: app/build/outputs/apk/debug/*.apk
+
+      # 只改一行版本号就能发新版：把下面 tag 与名字同步改掉即可
+      - name: 重命名成 ASCII（GitHub 会把中文文件名转义）
+        run: cp app/build/outputs/apk/debug/app-debug.apk RefreshOverclockStudio-v0.2.apk
+
+      - name: 发布到 Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.2
+          name: v0.2 — 刷新率超频工作台（加 AI 诊断）
+          body_path: .github/release-v0.2.md
+          files: RefreshOverclockStudio-v0.2.apk
+          fail_on_unmatched_files: true
