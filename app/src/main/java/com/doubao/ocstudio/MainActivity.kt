@@ -232,11 +232,12 @@ class MainActivity : Activity() {
             }
             val list = (a.panels.flatMap { it.rates } + fps).distinct().sorted().joinToString(",")
             log("目标档位表：$list")
+            val d = "$"
             val script = StringBuilder()
             script.append("for f in /data/adb/modules/*/fpsList; do\n")
-            script.append("  [ -f \"\\$f\" ] || continue\n")
-            script.append("  echo '$list' > \"\\$f\"\n")
-            script.append("  echo \"updated \\$f\"\n")
+            script.append("  [ -f \"${d}f\" ] || continue\n")
+            script.append("  echo '$list' > \"${d}f\"\n")
+            script.append("  echo \"updated ${d}f\"\n")
             script.append("done\n")
             script.append("ls -l /data/adb/modules/*/fpsList 2>/dev/null\n")
             log(RootShell.run(script.toString()).trim())
