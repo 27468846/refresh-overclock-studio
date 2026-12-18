@@ -3,16 +3,24 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// 内置 API Key 走环境变量注入（CI 里来自 GitHub Actions Secret），源码里不出现明文
+val nvapiKey: String = (System.getenv("NVAPI_KEY") ?: "").trim().replace("\"", "")
+
 android {
     namespace = "com.doubao.ocstudio"
     compileSdk = 34
+
+    buildFeatures {
+        buildConfig = true
+    }
 
     defaultConfig {
         applicationId = "com.doubao.ocstudio"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 3
+        versionName = "0.3"
+        buildConfigField("String", "NVAPI_KEY", "\"$nvapiKey\"")
     }
 
     buildTypes {

@@ -23,27 +23,44 @@ jobs:
         with:
           gradle-version: '8.2'
 
+      # 源码里一旦出现明文 key，直接失败，别把 Secret 泄进公开仓库
+      - name: 检查源码没有明文 API Key
+        run: |
+          if grep -rIlE "nvapi-[0-9A-Za-z_-]{10,}" --exclude-dir=.git . ; then
+            echo "::error::源码里出现明文 nvapi key，拒绝打包"
+            exit 1
+          fi
+          echo "没发现明文 key"
+
       - name: 单元测试（LZ4 / 白名单指令分析 / cpio）
+        env:
+          NVAPI_KEY: ${{ secrets.NVAPI_KEY }}
         run: gradle test --no-daemon --stacktrace
 
-      - name: 打包 APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: 打包 APK（内置 Key 由 Secret 注入）
+        env:
+          NVAPI_KEY: ${{ secrets.NVAPI_KEY }}
+        run: |
+          if [ -z "$NVAPI_KEY" ]; then
+            echo "::warning::仓库没配 secret NVAPI_KEY，APK 里内置 Key 为空，只能在 App 里手填"
+          fi
+          gradle assembleDebug --no-daemon --stacktrace
 
       - uses: actions/upload-artifact@v4
         with:
           name: RefreshOverclockStudio-debug
           path: app/build/outputs/apk/debug/*.apk
 
-      # 只改一行版本号就能发新版：把下面 tag 与名字同步改掉即可
+      # 发新版只改这里的 tag / 名字 / 文件名
       - name: 重命名成 ASCII（GitHub 会把中文文件名转义）
-        run: cp app/build/outputs/apk/debug/app-debug.apk RefreshOverclockStudio-v0.2.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk RefreshOverclockStudio-v0.3.apk
 
       - name: 发布到 Release
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2
-          name: v0.2 — 刷新率超频工作台（加 AI 诊断）
-          body_path: .github/release-v0.2.md
-          files: RefreshOverclockStudio-v0.2.apk
+          tag_name: v0.3
+          name: v0.3 — 刷新率超频工作台（内置 Key + 自动 AI 诊断）
+          body_path: .github/release-notes.md
+          files: RefreshOverclockStudio-v0.3.apk
           fail_on_unmatched_files: true
