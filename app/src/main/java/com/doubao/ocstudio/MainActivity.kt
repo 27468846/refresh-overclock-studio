@@ -2,7 +2,6 @@ package com.doubao.ocstudio
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.SharedPreferences
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
@@ -16,6 +15,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.content.SharedPreferences
 import java.io.File
 
 class MainActivity : Activity() {
@@ -87,7 +87,7 @@ class MainActivity : Activity() {
         col.addView(aiBase)
 
         aiModel = EditText(this)
-        aiModel.hint = "模型名，如 deepseek-ai/deepseek-r1"
+        aiModel.hint = "模型名，如 nvidia/nemotron-3.5-bolt-e4b"
         aiModel.setText(prefs.getString("model", Ai.DEFAULT_MODEL))
         col.addView(aiModel)
 
@@ -95,13 +95,15 @@ class MainActivity : Activity() {
         aiKey.hint = "API Key（已内置，可改）"
         aiKey.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         val savedKey = prefs.getString("key", "") ?: ""
-        aiKey.setText(if (savedKey.isNotEmpty()) savedKey else BuildConfig.NVAPI_KEY)
+        val builtInKey = BuildConfig.NVAPI_KEY
+        aiKey.setText(if (savedKey.isNotEmpty()) savedKey else builtInKey)
         col.addView(aiKey)
 
         askInput = EditText(this)
         askInput.hint = "想问 AI 的（可留空，用默认诊断）"
         col.addView(askInput)
 
+        col.addView(button("AI 诊断当前结果") { aiDiagnose() })
         autoAi = CheckBox(this)
         autoAi.text = "自动 AI 诊断（分析完 / 生成完自动跑）"
         autoAi.isChecked = prefs.getBoolean("auto", true)
@@ -110,7 +112,6 @@ class MainActivity : Activity() {
         }
         col.addView(autoAi)
 
-        col.addView(button("AI 诊断当前结果") { aiDiagnose() })
         col.addView(button("保存 AI 设置") {
             saveAi(aiBase.text.toString(), aiModel.text.toString(), aiKey.text.toString())
             toast("已保存")
@@ -387,9 +388,15 @@ class MainActivity : Activity() {
         }
     }
 
+    /** 额度用完 / 没权限这类错误，别再重试，直接把原因摆出来 */
+    private fun quotaLike(msg: String): Boolean =
+        msg.contains("额度") || msg.contains("quota") || msg.contains("403") ||
+            msg.contains("429") || msg.contains("Forbidden") || msg.contains("Authorization")
+
     /** 必须在后台线程跑 */
     private fun runAi(cfg: Ai.Cfg, askedIn: String) {
         val fps = fpsInput.text.toString().trim()
+        val asked = askedIn
         log("收集现场数据…")
         val facts = runCatching { deviceFacts() }.getOrElse { "（拿不到 root 日志：${it.message}）\n" }
         val mat = StringBuilder()
@@ -397,17 +404,30 @@ class MainActivity : Activity() {
         mat.append(material.toString())
         if (material.isEmpty()) mat.append("（还没做过分析，先点 ①）\n")
         mat.append("\n运行时证据：\n").append(facts)
-        val prompt = if (askedIn.isEmpty()) Ai.diagnosePrompt(mat.toString())
-        else askedIn + "\n\n现场材料：\n" + mat.toString()
+        val prompt = if (asked.isEmpty()) Ai.diagnosePrompt(mat.toString())
+        else asked + "\n\n现场材料：\n" + mat.toString()
         log("发给 ${cfg.model} 分析，边输出边看…\n")
         var streamed = false
+        var failed = false
         val text = runCatching {
             Ai.chat(cfg, prompt) { piece -> streamed = true; raw(piece) }
         }.getOrElse { e ->
-            log("流式失败（${e.message}），改非流式重试…")
-            Ai.chatOnce(cfg, prompt)
+            val msg = (e.message ?: "").trim()
+            if (quotaLike(msg)) {
+                failed = true
+                log("AI 用不了：$msg")
+                log("额度是按账号每 7 天算的，用完了只能等提示的时间恢复；想马上用就在上面换成自己的 key 或中转地址。")
+                ""
+            } else {
+                log("流式失败（$msg），改非流式重试…")
+                runCatching { Ai.chatOnce(cfg, prompt) }.getOrElse { e2 ->
+                    failed = true
+                    log("还是不行：${e2.message}")
+                    ""
+                }
+            }
         }
-        if (!streamed) log("\n" + text)
+        if (!failed && !streamed) log("\n" + text)
         log("\n—— AI 诊断结束 ——")
     }
 }
