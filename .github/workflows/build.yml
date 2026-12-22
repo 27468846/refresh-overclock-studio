@@ -46,6 +46,18 @@ jobs:
           fi
           gradle assembleDebug --no-daemon --stacktrace
 
+      # 确认 key 真的编进去了（只看长度，不打印内容）；没进去就让这次构建变红
+      - name: 校验内置 Key 已注入
+        run: |
+          python3 - <<'PY'
+          import zipfile, sys
+          z = zipfile.ZipFile('app/build/outputs/apk/debug/app-debug.apk')
+          blob = b''.join(z.read(n) for n in z.namelist() if n.endswith('.dex'))
+          hit = b'nvapi-' in blob
+          print('内置 key 存在:', hit)
+          sys.exit(0 if hit else 1)
+          PY
+
       - uses: actions/upload-artifact@v4
         with:
           name: RefreshOverclockStudio-debug
@@ -53,14 +65,14 @@ jobs:
 
       # 发新版只改这里的 tag / 名字 / 文件名
       - name: 重命名成 ASCII（GitHub 会把中文文件名转义）
-        run: cp app/build/outputs/apk/debug/app-debug.apk RefreshOverclockStudio-v0.3.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk RefreshOverclockStudio-v0.4.apk
 
       - name: 发布到 Release
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.3
-          name: v0.3 — 刷新率超频工作台（内置 Key + 自动 AI 诊断）
+          tag_name: v0.4
+          name: v0.4 — 内置 Key 真正生效 + 额度不足有提示
           body_path: .github/release-notes.md
-          files: RefreshOverclockStudio-v0.3.apk
+          files: RefreshOverclockStudio-v0.4.apk
           fail_on_unmatched_files: true
